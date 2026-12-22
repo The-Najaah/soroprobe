@@ -576,13 +576,33 @@ func TestCORSDisabledByDefault(t *testing.T) {
 	assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
 }
 
+func TestRouteNotFound(t *testing.T) {
+	t.Parallel()
+
+	h := newServer(t, stellartest.NewFake(t))
+	for _, target := range []string{"/missing", "/v1/missing"} {
+		rec := do(t, h, http.MethodGet, target, "", nil)
+		assert.Equal(t, http.StatusNotFound, rec.Code, target)
+		assert.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"), target)
+		assert.JSONEq(t, `{"error":"route not found"}`, rec.Body.String(), target)
+	}
+}
+
 func TestMethodNotAllowed(t *testing.T) {
 	t.Parallel()
 
 	h := newServer(t, stellartest.NewFake(t))
-
-	rec := do(t, h, http.MethodGet, "/v1/simulate", "", nil)
-	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	for _, tc := range []struct{ method, target, allow string }{
+		{http.MethodGet, "/v1/simulate", http.MethodPost},
+		{http.MethodPost, "/healthz", http.MethodGet},
+		{http.MethodPost, "/v1/inspect/example", http.MethodGet},
+	} {
+		rec := do(t, h, tc.method, tc.target, "", nil)
+		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, tc.target)
+		assert.Equal(t, tc.allow, rec.Header().Get("Allow"), tc.target)
+		assert.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"), tc.target)
+		assert.JSONEq(t, `{"error":"method not allowed"}`, rec.Body.String(), tc.target)
+	}
 }
 
 func TestChecksEndpoint(t *testing.T) {
@@ -779,14 +799,17 @@ func TestReadinessUnhealthyRPC(t *testing.T) {
 
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	assert.Equal(t, "unready", body["status"])
-	assert.Contains(t, body["reason"], "unhealthy")
+	assert.Equal(t, "rpc unhealthy", body["reason"])
 }
 
-func TestReadinessUnreachableRPC(t *testing.T) {
+// TestReadinessUnreachableRPCHidesDetail guards against the readiness
+// endpoint ever reflecting the underlying RPC error back to an unauthenticated
+// client: that error can carry the RPC URL, and the URL can carry an API key.
+func TestReadinessUnreachableRPCHidesDetail(t *testing.T) {
 	t.Parallel()
 
 	fake := stellartest.NewFake(t)
-	fake.HealthErr = errors.New("connection refused")
+	fake.HealthErr = errors.New("connection refused: https://rpc.example/?api-key=super-secret")
 	h := newServer(t, fake)
 
 	var body map[string]string
@@ -794,7 +817,9 @@ func TestReadinessUnreachableRPC(t *testing.T) {
 
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	assert.Equal(t, "unready", body["status"])
-	assert.Contains(t, body["reason"], "connection refused")
+	assert.Equal(t, "rpc unreachable", body["reason"])
+	assert.NotContains(t, body["reason"], "super-secret")
+	assert.NotContains(t, body["reason"], "connection refused")
 }
 
 func TestReadinessWrongNetworkRPC(t *testing.T) {
@@ -811,8 +836,7 @@ func TestReadinessWrongNetworkRPC(t *testing.T) {
 	rec := do(t, h, http.MethodGet, "/readyz", "", &body)
 
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
-	assert.Contains(t, body["reason"], "wrong network")
-	assert.Contains(t, body["reason"], "Public Global Stellar Network")
+	assert.Equal(t, "wrong network", body["reason"])
 }
 
 func TestReadinessAcceptsTheConfiguredNetwork(t *testing.T) {
@@ -1034,6 +1058,34 @@ func TestAuthAppliesToEveryV1Route(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusUnauthorized, rec.Code, "%s %s", rt.method, rt.target)
 	}
+}
+
+func TestEventsRejectsStartLedgerWithCursor(t *testing.T) {
+	t.Parallel()
+
+	h := newServer(t, stellartest.NewFake(t))
+
+	var body map[string]string
+	rec := do(t, h, http.MethodGet, "/v1/events/"+stellartest.SACContract+"?start_ledger=1000&cursor=abc", "", &body)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, body["error"], "--start-ledger")
+	assert.Contains(t, body["error"], "--cursor")
+}
+
+func TestEventsRejectsStartLedgerOutsideRetention(t *testing.T) {
+	t.Parallel()
+
+	fake := stellartest.NewFake(t)
+	fake.OldestLedger = 1000
+	h := newServer(t, fake)
+
+	var body map[string]string
+	rec := do(t, h, http.MethodGet, "/v1/events/"+stellartest.SACContract+"?start_ledger=500", "", &body)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, body["error"], "retention window")
+	assert.Empty(t, fake.EventsRequests)
 }
 
 func TestAPIStaysOpenWhenNoTokenIsConfigured(t *testing.T) {
